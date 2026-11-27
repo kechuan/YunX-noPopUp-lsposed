@@ -1,0 +1,118 @@
+name: Build YunX-NoPopup LSPosed Module
+
+on:
+  push:
+    branches:
+      - lsposed
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - lsposed
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # GitHub Actions 环境下跳过国内镜像，直连 Google / Maven Central / Xposed 官方源
+      YUNX_USE_MIRROR: "false"
+
+    steps:
+      - name: Checkout module source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-lsposed-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-lsposed-gradle-
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      # 可选正式发布签名：若仓库配置了 4 项 Secrets 则使用正式证书签名；
+      # 未配置时 app/build.gradle.kts 自动回退使用仓库内置 debug.keystore，开箱即出可直接安装的 APK。
+      - name: Prepare optional release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/lsposed-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            keytool -list -keystore "$KEYSTORE_FILE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
+            echo "YUNX_KEYSTORE_FILE=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "::notice::Using custom release keystore (alias: $KEY_ALIAS)"
+          else
+            echo "::notice::Release signing Secrets not set; falling back to repository debug.keystore"
+          fi
+
+      - name: Run unit tests and build release APK
+        env:
+          YUNX_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          YUNX_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          YUNX_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew testReleaseUnitTest assembleRelease --no-daemon
+
+      - name: Verify APK signature and rename artifact
+        run: |
+          set -e
+          SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Missing signed APK at $SRC_APK"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(ls "$SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$SRC_APK" | head -6
+
+          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          OUT_NAME="YunX-NoPopup-v${VERSION_NAME}-${SHORT_SHA}.apk"
+          cp "$SRC_APK" "$OUT_NAME"
+          echo "APK_FILE=$OUT_NAME" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=YunX-NoPopup-v${VERSION_NAME}-${SHORT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.APK_FILE }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --title "YunX-NoPopup $TAG" \
+              --generate-notes
+          fi

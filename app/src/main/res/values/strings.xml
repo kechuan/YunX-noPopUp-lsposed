@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YunX 去启动公告弹窗</string>
+    <string name="xposed_description">屏蔽 YunX（云析）启动自动弹出的公告/推广对话框，完整保留顶栏通知图标、未读角标与公告列表。</string>
+</resources>

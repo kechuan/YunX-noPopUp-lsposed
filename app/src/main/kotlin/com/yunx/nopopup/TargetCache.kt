@@ -5,17 +5,16 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 定位到的目标类与方法签名。
- * - 主防线：拦截 AnnouncementViewModel 中唯一初始值为 null 的 StateFlowImpl（即 _popup）的状态写入。
- * - 副防线：拦截 AnnouncementPopupDialog 渲染方法，作为未来上游重构 ViewModel 时的 UI 层兜底。
+ * 定位到的目标类与方法签名（v1.1.0 零热路径方案）。
+ * - 主防线：在 AnnouncementViewModel 构造完成时一次性解耦内部 _popup 与对外 popup 状态流，
+ *          不 Hook 任何全局高频 StateFlow 方法。
+ * - 副防线：拦截 AnnouncementPopupDialog 渲染方法（仅弹出公告时才会调用，下载/日常零触发）。
  */
 data class HookTargets(
     val readStoreClass: String? = null,
     val viewModelClass: String? = null,
     val stateFlowImplClass: String? = null,
     val stateFlowGetValueMethod: String? = null,
-    val stateFlowUpdateStateMethod: String? = null,
-    val stateFlowSetValueMethod: String? = null,
     val popupDialogClass: String? = null,
     val popupDialogMethod: String? = null,
     val popupDialogParamTypes: List<String> = emptyList(),
@@ -24,8 +23,7 @@ data class HookTargets(
         get() = !readStoreClass.isNullOrBlank() &&
             !viewModelClass.isNullOrBlank() &&
             !stateFlowImplClass.isNullOrBlank() &&
-            !stateFlowGetValueMethod.isNullOrBlank() &&
-            (!stateFlowUpdateStateMethod.isNullOrBlank() || !stateFlowSetValueMethod.isNullOrBlank())
+            !stateFlowGetValueMethod.isNullOrBlank()
 
     val hasFallbackUi: Boolean
         get() = !popupDialogClass.isNullOrBlank() &&
@@ -40,8 +38,6 @@ data class HookTargets(
         put("viewModelClass", viewModelClass ?: JSONObject.NULL)
         put("stateFlowImplClass", stateFlowImplClass ?: JSONObject.NULL)
         put("stateFlowGetValueMethod", stateFlowGetValueMethod ?: JSONObject.NULL)
-        put("stateFlowUpdateStateMethod", stateFlowUpdateStateMethod ?: JSONObject.NULL)
-        put("stateFlowSetValueMethod", stateFlowSetValueMethod ?: JSONObject.NULL)
         put("popupDialogClass", popupDialogClass ?: JSONObject.NULL)
         put("popupDialogMethod", popupDialogMethod ?: JSONObject.NULL)
         put("popupDialogParamTypes", JSONArray(popupDialogParamTypes))
@@ -63,8 +59,6 @@ data class HookTargets(
                 viewModelClass = optStr("viewModelClass"),
                 stateFlowImplClass = optStr("stateFlowImplClass"),
                 stateFlowGetValueMethod = optStr("stateFlowGetValueMethod"),
-                stateFlowUpdateStateMethod = optStr("stateFlowUpdateStateMethod"),
-                stateFlowSetValueMethod = optStr("stateFlowSetValueMethod"),
                 popupDialogClass = optStr("popupDialogClass"),
                 popupDialogMethod = optStr("popupDialogMethod"),
                 popupDialogParamTypes = params,
@@ -84,7 +78,7 @@ object TargetCache {
     private const val KEY_VERSION_CODE = "app_version_code"
     private const val KEY_LAST_UPDATE_TIME = "app_last_update_time"
     private const val KEY_PAYLOAD = "targets_json"
-    private const val CACHE_SCHEMA_VERSION = 1
+    private const val CACHE_SCHEMA_VERSION = 2
 
     fun load(context: Context, versionCode: Long, lastUpdateTime: Long): HookTargets? {
         return runCatching {

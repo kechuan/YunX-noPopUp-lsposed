@@ -19,8 +19,6 @@ class HookTargetsTest {
             viewModelClass = "vb.k",
             stateFlowImplClass = "dd.m0",
             stateFlowGetValueMethod = "getValue",
-            stateFlowUpdateStateMethod = "k",
-            stateFlowSetValueMethod = "j",
         )
         assertTrue(primaryOnly.hasPrimary)
         assertFalse(primaryOnly.hasFallbackUi)
@@ -28,7 +26,7 @@ class HookTargetsTest {
 
         val fallbackOnly = HookTargets(
             popupDialogClass = "kb.d",
-            popupDialogMethod = "c",
+            popupDialogMethod = "b",
             popupDialogParamTypes = listOf("za.a", "lc.a", "lc.a", "h1.m", "int"),
         )
         assertFalse(fallbackOnly.hasPrimary)
@@ -43,10 +41,8 @@ class HookTargetsTest {
             viewModelClass = "vb.k",
             stateFlowImplClass = "dd.m0",
             stateFlowGetValueMethod = "getValue",
-            stateFlowUpdateStateMethod = "k",
-            stateFlowSetValueMethod = "j",
             popupDialogClass = "kb.d",
-            popupDialogMethod = "c",
+            popupDialogMethod = "b",
             popupDialogParamTypes = listOf("za.a", "lc.a", "lc.a", "h1.m", "int"),
         )
         val restored = HookTargets.fromJson(original.toJson())

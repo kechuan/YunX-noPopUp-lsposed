@@ -2,12 +2,12 @@
 
 独立轻量 LSPosed 模块，直接作用于上游官方原版 **YunX（云析，`com.yunx.app`）**，仅屏蔽启动自动弹出的公告/推广对话框，**完整保留顶栏公告图标、未读角标、公告列表与详情页**。
 
-## 工作原理（抗 R8 混淆双防线）
+## 工作原理（抗 R8 混淆、零热路径开销双防线）
 
-1. **主防线（ViewModel 层根治）**
-   - 借助 [DexKit](https://github.com/LuckyPray/DexKit) 通过本地持久化键（`announcement_prefs` / `read_ids`）定位 `AnnouncementReadStore` → 定位 `AnnouncementViewModel` 与 `StateFlowImpl`（`updateState` / `setValue` / `getValue`）。
-   - 在 `AnnouncementViewModel` 构造完成时动态捕获唯一初始值为 `null` 的 `StateFlowImpl` 实例（即 `_popup`），并阻断其状态写入。
-   - `_list` 与 `unreadCount` 完全不受影响，因此公告页与未读红点角标 100% 保持原样。
+1. **主防线（ViewModel 层一次性指针解耦，0 热路径 Hook）**
+   - 借助 [DexKit](https://github.com/LuckyPray/DexKit) 通过本地持久化键（`announcement_prefs` / `read_ids`）定位 `AnnouncementReadStore` → 定位 `AnnouncementViewModel` 与 `StateFlowImpl`。
+   - 仅在 `AnnouncementViewModel` 构造完成瞬间执行一次：将唯一初始值为 `null` 的内部写入端 `_popup` 替换为独立哑元 `StateFlowImpl`，而对外暴露给 Compose 的 `popup`（`ReadonlyStateFlow`）仍指向原本永不更新的 `null` 实例。
+   - **完全不 Hook 全局高频 `StateFlowImpl` 更新方法**，下载、滑动与界面渲染 100% 保持原生路径零开销；`_list` 与 `unreadCount` 完全不受影响，公告页与未读红点角标 100% 保持原样。
 2. **副防线（UI 层双保险）**
    - 通过特征字符串（`onDetail` / `onDismiss`）及资源 ID（`vm_announcement_latest` / `vm_announcement_view_detail`）兜底定位 `AnnouncementPopupDialog`，直接跳过弹窗渲染。
 3. **版本缓存，冷启动零开销**

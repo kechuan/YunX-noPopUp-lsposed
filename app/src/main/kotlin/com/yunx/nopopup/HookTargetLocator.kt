@@ -26,22 +26,16 @@ object HookTargetLocator {
         var viewModel: ClassData? = null
         var stateFlowImpl: ClassData? = null
         var getValueMethod: MethodData? = null
-        var updateStateMethod: MethodData? = null
-        var setValueMethod: MethodData? = null
 
         if (readStore != null) {
             val pair = locateViewModelAndStateFlow(bridge, readStore)
             if (pair != null) {
                 viewModel = pair.first
                 stateFlowImpl = pair.second
-                log("locateViewModel -> ${viewModel.name}, StateFlowImpl -> ${stateFlowImpl.name}")
-
                 getValueMethod = locateStateFlowGetValue(stateFlowImpl)
-                updateStateMethod = locateStateFlowUpdateState(stateFlowImpl)
-                setValueMethod = locateStateFlowSetValue(stateFlowImpl)
                 log(
-                    "StateFlowImpl methods -> getValue=${getValueMethod?.name}, " +
-                        "updateState=${updateStateMethod?.name}, setValue=${setValueMethod?.name}"
+                    "locateViewModel -> ${viewModel.name}, StateFlowImpl -> ${stateFlowImpl.name}, " +
+                        "getValue=${getValueMethod?.name}"
                 )
             }
         }
@@ -58,8 +52,6 @@ object HookTargetLocator {
             viewModelClass = viewModel?.name,
             stateFlowImplClass = stateFlowImpl?.name,
             stateFlowGetValueMethod = getValueMethod?.name,
-            stateFlowUpdateStateMethod = updateStateMethod?.name,
-            stateFlowSetValueMethod = setValueMethod?.name,
             popupDialogClass = popupDialog?.className,
             popupDialogMethod = popupDialog?.name,
             popupDialogParamTypes = popupDialog?.paramTypeNames ?: emptyList(),
@@ -113,7 +105,6 @@ object HookTargetLocator {
                 .groupingBy { it.typeName }
                 .eachCount()
 
-            // 按该字段类型在 ViewModel 内出现次数从高到低检查（_list/_detail/_popup 共 3 个 StateFlowImpl 字段）
             val repeatedTypes = typeCounts.entries
                 .filter { (type, count) ->
                     count >= 2 &&
@@ -143,11 +134,12 @@ object HookTargetLocator {
         }
         if (!hasAtomicUpdaterField) return false
         val hasStateVolatileField = cls.fields.any {
-            !Modifier.isStatic(it.modifiers) && it.name.contains("state", ignoreCase = true) && it.typeName == "java.lang.Object"
+            !Modifier.isStatic(it.modifiers) &&
+                it.name.contains("state", ignoreCase = true) &&
+                it.typeName == "java.lang.Object"
         }
         if (hasStateVolatileField) return true
-        // 兜底：存在无参返回 Object 的 getValue 以及 (Object, Object)->boolean 的 updateState
-        return locateStateFlowGetValue(cls) != null && locateStateFlowUpdateState(cls) != null
+        return locateStateFlowGetValue(cls) != null
     }
 
     /** 定位 StateFlowImpl.getValue(): Object */
@@ -158,39 +150,11 @@ object HookTargetLocator {
                 it.paramCount == 0 &&
                 it.returnTypeName == "java.lang.Object"
         }
-        // 优先匹配调用了 AtomicReferenceFieldUpdater.get(Object) 的方法
         candidates.firstOrNull { method ->
             method.invokes.any { it.className == ATOMIC_REF_UPDATER && it.name == "get" }
         }?.let { return it }
 
         return candidates.firstOrNull { it.name == "getValue" } ?: candidates.singleOrNull()
-    }
-
-    /** 定位 StateFlowImpl.updateState(Object, Object): Boolean（setValue / compareAndSet / emit 最终都汇总到此） */
-    private fun locateStateFlowUpdateState(stateFlowImpl: ClassData): MethodData? {
-        val candidates = stateFlowImpl.methods.filter {
-            it.isMethod &&
-                !Modifier.isStatic(it.modifiers) &&
-                it.returnTypeName == "boolean" &&
-                it.paramTypeNames == listOf("java.lang.Object", "java.lang.Object")
-        }
-        // compareAndSet 也是 (Object, Object)->boolean，但只有 updateState 直接调用 AtomicReferenceFieldUpdater.set
-        candidates.firstOrNull { method ->
-            method.invokes.any { it.className == ATOMIC_REF_UPDATER && it.name == "set" }
-        }?.let { return it }
-
-        // 兜底：compareAndSet 只是一层极短的代理调用，updateState 包含完整同步循环，指令数显著更长
-        return candidates.maxByOrNull { it.opCodes.size }
-    }
-
-    /** 定位 StateFlowImpl.setValue(Object): Unit */
-    private fun locateStateFlowSetValue(stateFlowImpl: ClassData): MethodData? {
-        return stateFlowImpl.methods.singleOrNull {
-            it.isMethod &&
-                !Modifier.isStatic(it.modifiers) &&
-                it.returnTypeName == "void" &&
-                it.paramTypeNames == listOf("java.lang.Object")
-        }
     }
 
     /**
@@ -204,7 +168,6 @@ object HookTargetLocator {
         latestStringResId: Int,
         viewDetailStringResId: Int,
     ): MethodData? {
-        // 路径 A：字符串特征 + 5 参数签名 (Announcement, Function0, Function0, Composer, int) -> void
         val byStrings = bridge.findMethod {
             matcher {
                 modifiers = Modifier.STATIC
@@ -215,7 +178,6 @@ object HookTargetLocator {
         }.filter(::looksLikePopupDialogSignature)
         if (byStrings.size == 1) return byStrings.first()
 
-        // 路径 B：通过资源 ID 追踪 lambda 的调用方
         val resIds = listOf(latestStringResId, viewDetailStringResId).filter { it != 0 }
         for (resId in resIds) {
             val lambdaMethods = bridge.findMethod {
@@ -245,7 +207,6 @@ object HookTargetLocator {
     private fun looksLikePopupDialogSignature(method: MethodData): Boolean {
         val params = method.paramTypeNames
         if (params.size != 5) return false
-        // param[1] (onDetail) 与 param[2] (onDismiss) 都是 Function0，类型相同；param[4] 是 Composer 的 changed: Int
         return params[1] == params[2] && params[4] == "int"
     }
 }

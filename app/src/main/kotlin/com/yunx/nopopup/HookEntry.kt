@@ -12,17 +12,17 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import org.luckypray.dexkit.DexKitBridge
 import java.lang.reflect.Field
-import java.lang.reflect.Method
-import java.util.Collections
-import java.util.WeakHashMap
+import java.lang.reflect.Modifier
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * YunX (云析) 去启动公告弹窗 LSPosed 模块入口。
+ * YunX (云析) 去启动公告弹窗 LSPosed 模块入口（v1.1.0 零热路径 Hook 架构）。
  *
- * 效果：
- * - 彻底屏蔽启动时自动弹出的公告/推广 AlertDialog（零闪烁）；
- * - 完整保留启动拉取公告列表、顶栏公告图标、未读红点角标、公告列表页、公告详情页与已读状态。
+ * 特点：
+ * - 不 Hook 任何全局高频方法（如 StateFlowImpl.updateState/setValue），下载与日常渲染 0 额外开销；
+ * - 仅在 AnnouncementViewModel 构造完成瞬间执行一次指针解耦（将内部写入端 _popup 替换为独立哑元流，
+ *   对外监听端 popup 仍保持初始值 null），并保留 AnnouncementPopupDialog UI 层双保险；
+ * - 完整保留顶栏公告图标、未读红点角标、公告列表页与详情页。
  */
 class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
 
@@ -35,13 +35,6 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         private var modulePath: String? = null
 
         private val hookedInProcess = AtomicBoolean(false)
-
-        /**
-         * 记录被识别为 AnnouncementViewModel._popup 的 StateFlowImpl 实例。
-         * StateFlowImpl 未重写 equals/hashCode，使用弱引用集合按对象身份跟踪且不会导致 ViewModel 内存泄漏。
-         */
-        private val blockedPopupFlows: MutableMap<Any, Boolean> =
-            Collections.synchronizedMap(WeakHashMap())
 
         private fun log(msg: String) {
             XposedBridge.log("$LOG_TAG $msg")
@@ -101,7 +94,6 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
 
             if (!applyHooks(targets, classLoader)) {
                 if (fromCache) {
-                    // 极少数场景（例如同时间戳覆盖安装）缓存失配：自动清缓存并重扫一次
                     log("Cached targets failed to bind; clearing cache and rescanning APK")
                     TargetCache.clear(app)
                     val rescanned = scanApkTargets(app, apkPath)
@@ -143,7 +135,7 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
     private fun applyHooks(targets: HookTargets, classLoader: ClassLoader): Boolean {
         var anyBound = false
         if (targets.hasPrimary) {
-            anyBound = bindPrimaryViewModelHook(targets, classLoader) || anyBound
+            anyBound = bindPrimaryDecoupleHook(targets, classLoader) || anyBound
         }
         if (targets.hasFallbackUi) {
             anyBound = bindFallbackUiHook(targets, classLoader) || anyBound
@@ -152,12 +144,12 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
     }
 
     /**
-     * 主防线：
-     * 1. Hook AnnouncementViewModel.<init>(AnnouncementReadStore)，在构造完成瞬间找出唯一初始值为 null
-     *    的 StateFlowImpl 字段（即 _popup），登记其对象实例。
-     * 2. Hook StateFlowImpl.updateState(Object, Object) 与 setValue(Object)，阻断所有向该实例写入状态的操作。
+     * 主防线（零热路径开销）：
+     * 仅 Hook AnnouncementViewModel.<init>(AnnouncementReadStore) 一次。
+     * 构造完成后，将唯一初始值为 null 的内部写入端 StateFlowImpl（_popup）替换为一个全新哑元实例，
+     * 而对外暴露给 Compose 订阅的 ReadonlyStateFlow（popup）仍指向原本永不更新的 null 实例。
      */
-    private fun bindPrimaryViewModelHook(targets: HookTargets, classLoader: ClassLoader): Boolean {
+    private fun bindPrimaryDecoupleHook(targets: HookTargets, classLoader: ClassLoader): Boolean {
         return runCatching {
             val readStoreClass = XposedHelpers.findClass(targets.readStoreClass!!, classLoader)
             val viewModelClass = XposedHelpers.findClass(targets.viewModelClass!!, classLoader)
@@ -166,9 +158,19 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
             val getValueMethod = stateFlowClass.getDeclaredMethod(targets.stateFlowGetValueMethod!!).apply {
                 isAccessible = true
             }
+            val stateFlowCtor = stateFlowClass.getDeclaredConstructor(Any::class.java).apply {
+                isAccessible = true
+            }
+            val rawStateField: Field = stateFlowClass.declaredFields
+                .firstOrNull { !Modifier.isStatic(it.modifiers) && it.type == Any::class.java }
+                ?.apply { isAccessible = true }
+                ?: run {
+                    log("Primary hook aborted: raw state field not found in ${stateFlowClass.name}")
+                    return false
+                }
 
             val stateFlowFields: List<Field> = viewModelClass.declaredFields
-                .filter { it.type == stateFlowClass }
+                .filter { !Modifier.isStatic(it.modifiers) && it.type == stateFlowClass }
                 .onEach { it.isAccessible = true }
 
             if (stateFlowFields.isEmpty()) {
@@ -176,87 +178,80 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
                 return false
             }
 
-            val updateStateMethod: Method? = targets.stateFlowUpdateStateMethod?.let { name ->
-                runCatching {
-                    stateFlowClass.getDeclaredMethod(name, Any::class.java, Any::class.java)
-                }.getOrNull()
-            }
-            val setValueMethod: Method? = targets.stateFlowSetValueMethod?.let { name ->
-                runCatching {
-                    stateFlowClass.getDeclaredMethod(name, Any::class.java)
-                }.getOrNull()
-            }
-
-            if (updateStateMethod == null && setValueMethod == null) {
-                log("Primary hook aborted: neither updateState nor setValue found on ${stateFlowClass.name}")
-                return false
-            }
-
-            // 1. 监听 AnnouncementViewModel 构造，捕获初始值为 null 的 _popup StateFlow 实例
             XposedHelpers.findAndHookConstructor(
                 viewModelClass,
                 readStoreClass,
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val vm = param.thisObject ?: return
-                        var captured = 0
+                        var decoupled = 0
                         for (field in stateFlowFields) {
-                            val flow = runCatching { field.get(vm) }.getOrNull() ?: continue
-                            val initialValue = runCatching { getValueMethod.invoke(flow) }.getOrNull()
-                            if (initialValue == null) {
-                                blockedPopupFlows[flow] = true
-                                captured++
+                            val originalFlow = runCatching { field.get(vm) }.getOrNull() ?: continue
+                            val initialValue = runCatching { getValueMethod.invoke(originalFlow) }.getOrNull()
+                            if (initialValue != null) continue
+
+                            if (!hasWrapperReferencing(vm, field, originalFlow)) {
+                                log("Skipped decoupling ${viewModelClass.name}.${field.name}: no wrapper flow found (relying on UI fallback)")
+                                continue
+                            }
+
+                            val rawNullSentinel = runCatching { rawStateField.get(originalFlow) }.getOrNull()
+                            if (rawNullSentinel == null) {
+                                log("Skipped decoupling ${viewModelClass.name}.${field.name}: null sentinel unavailable")
+                                continue
+                            }
+
+                            runCatching {
+                                val sinkFlow = stateFlowCtor.newInstance(rawNullSentinel)
+                                field.set(vm, sinkFlow)
+                                decoupled++
+                                log("Decoupled ${viewModelClass.name}.${field.name} from public StateFlow (zero hot-path hooks)")
+                            }.onFailure { err ->
+                                log("Failed to decouple ${viewModelClass.name}.${field.name}: $err")
                             }
                         }
-                        log("Captured $captured popup StateFlow instance(s) from ${viewModelClass.name}")
+                        if (decoupled == 0) {
+                            log("No _popup field decoupled in ${viewModelClass.name}; UI fallback remains active")
+                        }
                     }
                 },
             )
 
-            // 2. 拦截 StateFlowImpl.updateState(expected, newState) —— 所有更新路径（含 R8 内联）均汇入此方法
-            if (updateStateMethod != null) {
-                XposedBridge.hookMethod(
-                    updateStateMethod,
-                    object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val self = param.thisObject ?: return
-                            if (!blockedPopupFlows.containsKey(self)) return
-                            val newValue = param.args.getOrNull(1)
-                            if (newValue != null && !isNullSentinel(newValue)) {
-                                log("Blocked startup announcement popup via updateState: ${newValue.toString().take(120)}")
-                            }
-                            param.result = true
-                        }
-                    },
-                )
-            }
-
-            // 3. 同步拦截 StateFlowImpl.setValue(newValue)
-            if (setValueMethod != null) {
-                XposedBridge.hookMethod(
-                    setValueMethod,
-                    object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val self = param.thisObject ?: return
-                            if (!blockedPopupFlows.containsKey(self)) return
-                            val newValue = param.args.getOrNull(0)
-                            if (newValue != null) {
-                                log("Blocked startup announcement popup via setValue: ${newValue.toString().take(120)}")
-                            }
-                            param.result = null
-                        }
-                    },
-                )
-            }
-
-            log(
-                "Primary hook active: ${viewModelClass.name}(${readStoreClass.name}) -> " +
-                    "${stateFlowClass.name}[update=${updateStateMethod?.name}, set=${setValueMethod?.name}]"
-            )
+            log("Primary decouple hook active on ${viewModelClass.name}(${readStoreClass.name}) [0 hot-path hooks]")
             true
         }.onFailure { err ->
-            log("Failed to bind primary ViewModel hook: $err")
+            log("Failed to bind primary decouple hook: $err")
         }.getOrDefault(false)
+    }
+
+    /**
+     * 检查 ViewModel 中是否存在另一个包装字段（如 ReadonlyStateFlow `val popup = _popup.asStateFlow()`）
+     * 持有对 [originalFlow] 的引用，确认将写入端替换为哑元流后订阅端仍保持原 null 实例。
+     */
+    private fun hasWrapperReferencing(vm: Any, sourceField: Field, originalFlow: Any): Boolean {
+        for (other in vm.javaClass.declaredFields) {
+            if (other == sourceField || Modifier.isStatic(other.modifiers)) continue
+            if (other.type.isPrimitive) continue
+            val wrapper = runCatching {
+                other.isAccessible = true
+                other.get(vm)
+            }.getOrNull() ?: continue
+            if (wrapper === originalFlow) continue
+
+            var cls: Class<*>? = wrapper.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (inner in cls.declaredFields) {
+                    if (Modifier.isStatic(inner.modifiers) || inner.type.isPrimitive) continue
+                    val ref = runCatching {
+                        inner.isAccessible = true
+                        inner.get(wrapper)
+                    }.getOrNull()
+                    if (ref === originalFlow) return true
+                }
+                cls = cls.superclass
+            }
+        }
+        return false
     }
 
     /**
@@ -299,9 +294,6 @@ class HookEntry : IXposedHookZygoteInit, IXposedHookLoadPackage {
         "double" -> Double::class.javaPrimitiveType!!
         else -> XposedHelpers.findClass(typeName, classLoader)
     }
-
-    /** Kotlin Coroutines 的 NullSurrogateKt.NULL 是一个 Symbol("NULL")，其 toString 为 "<NULL>" */
-    private fun isNullSentinel(obj: Any): Boolean = obj.toString() == "<NULL>"
 
     @Suppress("DEPRECATION")
     private fun getPackageInfoCompat(context: Context): PackageInfo {
